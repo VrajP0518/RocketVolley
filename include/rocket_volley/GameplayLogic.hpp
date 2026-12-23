@@ -74,6 +74,9 @@ struct TeamAvoidance {
 [[nodiscard]] float volleyLift(Vec3 contactNormal, float closingSpeed, float outgoingVerticalSpeed);
 [[nodiscard]] Vec3 volleyVelocityChange(Vec3 contactNormal, float closingSpeed, Vec3 carVelocity, Vec3 outgoing);
 [[nodiscard]] Vec3 controlledVolleyVelocity(BallKinematics shot, float gravity, const ArenaGeometry &arena = {});
+// An intentional set is a single contact impulse. The receiver still has to meet it.
+[[nodiscard]] Vec3 setVelocity(Vec3 ball, Vec3 receiver, int team, bool pro);
+[[nodiscard]] Vec3 powerShotVelocity(Vec3 velocity, bool pro);
 [[nodiscard]] bool ballEscaped(Vec3 position, const ArenaGeometry &arena = {});
 // Rally finishes before the clock decides the winner. -1 means play another rally.
 [[nodiscard]] int winnerAfterPoint(const std::array<int, 2> &score, int limit,

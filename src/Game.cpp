@@ -547,6 +547,7 @@ struct Controls {
     bool dodgePressed = false;
     bool boostHeld = false;
     bool powerupPressed = false;
+    bool setHeld = false;
 };
 
 enum class BindAction : std::size_t {
@@ -562,6 +563,7 @@ enum class BindAction : std::size_t {
     Pause,
     Restart,
     MainMenu,
+    Set,
     Count,
 };
 
@@ -579,10 +581,11 @@ constexpr std::array<const char *, BindingCount> BindingLabels{
     "PAUSE",
     "RESTART MATCH",
     "MAIN MENU",
+    "SET TO TEAMMATE (HOLD)",
 };
 constexpr std::array<const char *, BindingCount> BindingSettingNames{
     "forward", "reverse", "steer_left", "steer_right", "jump", "boost",
-    "dodge", "powerup", "camera", "pause", "restart", "main_menu"};
+    "dodge", "powerup", "camera", "pause", "restart", "main_menu", "set_ball"};
 constexpr std::array<int, BindingCount> DefaultBindings{
     KEY_W,
     KEY_S,
@@ -596,6 +599,7 @@ constexpr std::array<int, BindingCount> DefaultBindings{
     KEY_ESCAPE,
     KEY_R,
     KEY_M,
+    KEY_F,
 };
 
 struct Car {
@@ -617,6 +621,8 @@ struct Car {
     Vec3 aiTarget{};
     bool aiShotCommitted = false;
     bool aiYielding = false;
+    bool boosting = false;
+    bool setHeld = false;
     float touchRecovery = 0.0F;
     int jumpsUsed = 0;
     bool dodgeAvailable = true;
@@ -922,7 +928,7 @@ struct Game::Impl {
     std::string careerUnlockNotice;
     float careerUnlockTimer = 0.0F;
     int lastTouchTeam = -1;
-    int pendingThirdTouchBoostTeam = -1;
+    int setReceiver = -1;
     float previousBallZ = 0.0F;
     std::uint32_t simulationTick = 0;
     std::uint32_t snapshotSequence = 0;
@@ -936,6 +942,7 @@ struct Game::Impl {
     bool shouldExit = false;
     bool automatedPlayer = false;
     bool serveInProgress = false;
+    bool quickServe = false;
     bool trainingBallHasTouchedGround = false;
     bool trainingReturnSuccessful = false;
     bool challengeNewRecord = false;
@@ -992,7 +999,7 @@ struct Game::Impl {
         audio.initialize();
 
         cubeModel = LoadModelFromMesh(GenMeshCube(1.0F, 1.0F, 1.0F));
-        ballModel = LoadModelFromMesh(GenMeshSphere(BallRadius, 12, 8));
+        ballModel = LoadModelFromMesh(GenMeshSphere(BallRadius, 20, 32));
         previewTarget = LoadRenderTexture(560, 380);
         sceneTarget = LoadRenderTexture(ScreenWidth, ScreenHeight);
         SetTextureFilter(sceneTarget.texture, TEXTURE_FILTER_BILINEAR);
@@ -1362,6 +1369,7 @@ struct Game::Impl {
 
     void readSettings(std::istream &input) {
         auto loadedBindings = bindings;
+        bool hasSetBinding = false;
         std::string line;
         while (std::getline(input, line)) {
             const std::size_t separator = line.find('=');
@@ -1379,6 +1387,7 @@ struct Game::Impl {
             for (std::size_t index = 0; index < BindingCount; ++index) {
                 if (name == BindingSettingNames[index]) {
                     loadedBindings[index] = value;
+                    if (index == bindingIndex(BindAction::Set)) hasSetBinding = true;
                 }
             }
             if (name == "body") bodyColorIndex = value;
@@ -1423,6 +1432,13 @@ struct Game::Impl {
         arenaSelection = std::clamp(arenaSelection, 0, static_cast<int>(ArenaThemes.size()));
         if (arenaSelection > 0) {
             activeArenaIndex = arenaSelection - 1;
+        }
+        // Older profiles may already use F for another action.
+        if (!hasSetBinding) {
+            for (int key = KEY_F; key <= KEY_Z; ++key) {
+                loadedBindings[bindingIndex(BindAction::Set)] = key;
+                if (bindingsAreUnique(loadedBindings)) break;
+            }
         }
         bindings = bindingsAreUnique(loadedBindings) ? loadedBindings : DefaultBindings;
         const int previousMilestones = careerMilestones;
@@ -1609,6 +1625,8 @@ struct Game::Impl {
         car.aiTarget = position;
         car.aiShotCommitted = false;
         car.aiYielding = false;
+        car.boosting = false;
+        car.setHeld = false;
         car.touchRecovery = 0.0F;
         car.jumpsUsed = 0;
         car.dodgeAvailable = true;
@@ -1839,6 +1857,7 @@ struct Game::Impl {
         for (Car &car : cars) {
             car.magnetTimer = 0.0F;
         }
+        quickServe = false;
         servingTeam = nextServingTeam;
         receivingTeam = 1 - servingTeam;
         const int activeCount = activeCarsPerTeam();
@@ -2519,7 +2538,7 @@ struct Game::Impl {
         receivePending = false;
         teamTouches = {0, 0};
         lastTouchTeam = -1;
-        pendingThirdTouchBoostTeam = -1;
+        setReceiver = -1;
         thirdTouchBoostTimer = 0.0F;
         touchNotice.clear();
         touchNoticeTimer = 0.0F;
@@ -2529,17 +2548,17 @@ struct Game::Impl {
         if (team < 0 || team > 1) {
             return TouchResult::Normal;
         }
+        setReceiver = -1;
+        thirdTouchBoostTimer = 0.0F;
         ++matchTouches[team];
         if (team == receivingTeam) receivePending = false;
         if (lastTouchTeam != team) {
             teamTouches = {0, 0};
             teamTouches[team] = 1;
             lastTouchTeam = team;
-            pendingThirdTouchBoostTeam = -1;
         } else if (teamTouches[team] >= 3) {
             if (practiceMode()) {
                 teamTouches[team] = 1;
-                pendingThirdTouchBoostTeam = -1;
                 touchNotice = "TRAINING TOUCH COUNT RESTARTED";
                 touchNoticeTimer = 1.4F;
                 return TouchResult::Normal;
@@ -2552,45 +2571,69 @@ struct Game::Impl {
         }
 
         if (teamTouches[team] == 3) {
-            pendingThirdTouchBoostTeam = team;
-            touchNotice = "THREE TOUCH POWER READY";
+            thirdTouchBoostTimer = 1.6F;
+            touchNotice = team == 0 ? "BLUE POWER SHOT" : "ORANGE POWER SHOT";
             touchNoticeTimer = 1.7F;
             return TouchResult::PowerReady;
         }
-        touchNotice = TextFormat("%s TOUCH %d / 3", team == 0 ? "BLUE" : "ORANGE", teamTouches[team]);
-        touchNoticeTimer = 1.1F;
+        touchNoticeTimer = 0.0F;
         return TouchResult::Normal;
     }
 
-    void applyThirdTouchBoostIfCrossed() {
-        if (pendingThirdTouchBoostTeam < 0) {
-            return;
+    int chooseSetReceiver(const Car &passer, Vec3 position) const {
+        const float side = passer.team == 0 ? 1.0F : -1.0F;
+        if (!competitiveMode() || position.z * side < 1.2F) return -1;
+        int receiver = -1;
+        float best = 100.0F;
+        for (const Car &other : cars) {
+            if (other.team != passer.team || other.slot == passer.slot || !isCarAvailable(other.slot)) continue;
+            const Transform pose = physics.transform(other.body);
+            if (pose.position.z * side < 2.0F || pose.position.y > 4.0F
+                || Vector3RotateByQuaternion({0, 1, 0}, toRay(pose.rotation)).y < 0.45F) continue;
+            const float distance = length2D(subtract(pose.position, position));
+            if (distance < 3.0F || distance > 15.0F) continue;
+            const float cost = std::abs(distance - 7.0F) + std::abs(pose.position.z * side - 11.0F) * 0.4F
+                + other.touchRecovery * 5.0F - (other.human && !automatedPlayer ? 4.0F : 0.0F);
+            if (cost < best) { best = cost; receiver = other.slot; }
         }
-        const Transform ballTransform = physics.transform(ball);
-        const float teamSide = pendingThirdTouchBoostTeam == 0 ? 1.0F : -1.0F;
-        const bool crossedNet = previousBallZ * teamSide >= -0.1F
-            && ballTransform.position.z * teamSide < -0.1F;
-        if (!crossedNet) {
-            return;
-        }
+        return receiver;
+    }
 
-        Vec3 velocity = physics.linearVelocity(ball);
-        const float speed = length(velocity);
-        if (speed > 0.1F) {
-            const float maximum = difficulty == Difficulty::Rookie ? 18.0F : 28.0F;
-            const float boostedSpeed = std::min(maximum, speed * 1.22F);
-            const float scale = boostedSpeed / speed;
-            velocity.x *= scale;
-            velocity.y *= scale;
-            velocity.z *= scale;
-            physics.setLinearVelocity(ball, velocity);
+    void playVolley(Car &car, TouchResult result, ContactImpact impact) {
+        const Vec3 position = physics.transform(ball).position;
+        const bool pro = difficulty == Difficulty::Pro;
+        if (car.setHeld && result == TouchResult::Normal && ballFreezeTimer <= 0.0F
+            && impact.normal.y > -0.1F && impact.closingSpeed > 1.0F) {
+            setReceiver = chooseSetReceiver(car, position);
+            if (setReceiver >= 0) {
+                const Vec3 receiver = physics.transform(cars[setReceiver].body).position;
+                physics.setLinearVelocity(ball, setVelocity(position, receiver, car.team, pro));
+                touchNotice = car.team == 1 ? "ORANGE SET" : (setReceiver == 0 && gameMode != GameMode::LocalCoop
+                    ? "SET TO YOU" : TextFormat("SET TO P%d", setReceiver + 1));
+                touchNoticeTimer = 1.1F;
+                return;
+            }
         }
-        thirdTouchBoostTimer = 1.1F;
-        touchNotice = "THREE TOUCH POWER!";
-        touchNoticeTimer = 1.8F;
-        audio.play(audio.boost);
-        emitBurst(ballTransform.position, pendingThirdTouchBoostTeam == 0 ? SKYBLUE : ORANGE, 26, 5.4F, 0.16F);
-        pendingThirdTouchBoostTeam = -1;
+        const Vec3 change = volleyVelocityChange(impact.normal, impact.closingSpeed,
+            physics.linearVelocity(car.body), physics.linearVelocity(ball));
+        physics.addImpulse(ball, {change.x * BallMass, change.y * BallMass, change.z * BallMass});
+        Vec3 shot = physics.linearVelocity(ball);
+        if (competitiveMode() && rallyTouches == 1 && car.slot == servingCar && impact.closingSpeed > 2.0F && shot.y > 0.0F) {
+            // Turn some of the toss's excess loft into forward momentum on a clean serve.
+            const float side = car.team == 0 ? 1.0F : -1.0F;
+            if (shot.z * side < -3.0F) {
+                shot.z -= side * (pro ? 1.5F : 3.5F);
+                shot.y = pro ? std::max(shot.y, 12.0F) : clamp(shot.y, 9.5F, 12.0F);
+            }
+        }
+        if (result == TouchResult::PowerReady) {
+            shot = powerShotVelocity(shot, pro);
+            audio.play(audio.boost);
+            emitBurst(position, GOLD, 24, 6.0F, 0.16F);
+        }
+        if (impact.closingSpeed > 2.0F && ballFreezeTimer <= 0.0F)
+            shot = controlledVolleyVelocity({position, shot}, pro ? 18.0F : 10.44F);
+        physics.setLinearVelocity(ball, shot);
     }
 
     net::PlayerInputPacket makeInputPacket(Controls controls, std::uint8_t playerSlot) {
@@ -2604,6 +2647,7 @@ struct Game::Impl {
         if (controls.dodgePressed) packet.flags |= net::DodgePressed;
         if (controls.boostHeld) packet.flags |= net::BoostHeld;
         if (controls.powerupPressed) packet.flags |= net::PowerupPressed;
+        if (controls.setHeld) packet.flags |= net::SetHeld;
         return packet;
     }
 
@@ -2615,6 +2659,7 @@ struct Game::Impl {
         controls.dodgePressed = (packet.flags & net::DodgePressed) != 0;
         controls.boostHeld = (packet.flags & net::BoostHeld) != 0;
         controls.powerupPressed = (packet.flags & net::PowerupPressed) != 0;
+        controls.setHeld = (packet.flags & net::SetHeld) != 0;
         return controls;
     }
 
@@ -2669,6 +2714,7 @@ struct Game::Impl {
         source.jumpPressed = true;
         source.boostHeld = true;
         source.powerupPressed = true;
+        source.setHeld = true;
         const net::PlayerInputPacket input = makeInputPacket(source, 1);
         const std::vector<std::uint8_t> inputBytes = net::encodePlayerInput(input);
         const auto decodedInput = net::decodePlayerInput(inputBytes);
@@ -2676,7 +2722,8 @@ struct Game::Impl {
             || decodedInput->playerSlot != 1 || decodedInput->throttle != 0.75F
             || decodedInput->steer != -0.4F || (decodedInput->flags & net::JumpPressed) == 0
             || (decodedInput->flags & net::BoostHeld) == 0
-            || (decodedInput->flags & net::PowerupPressed) == 0) {
+            || (decodedInput->flags & net::PowerupPressed) == 0
+            || !controlsFromInputPacket(*decodedInput).setHeld) {
             return false;
         }
 
@@ -2714,6 +2761,7 @@ struct Game::Impl {
         controls.dodgePressed = IsKeyPressed(boundKey(BindAction::Dodge));
         controls.boostHeld = IsKeyDown(boundKey(BindAction::Boost));
         controls.powerupPressed = IsKeyPressed(boundKey(BindAction::Powerup));
+        controls.setHeld = IsKeyDown(boundKey(BindAction::Set));
         return controls;
     }
 
@@ -2731,6 +2779,7 @@ struct Game::Impl {
         controls.boostHeld = IsGamepadButtonDown(0, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT)
             || GetGamepadAxisMovement(0, GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.25F;
         controls.powerupPressed = IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_TRIGGER_1);
+        controls.setHeld = IsGamepadButtonDown(0, GAMEPAD_BUTTON_RIGHT_TRIGGER_1);
         return controls;
     }
 
@@ -2743,6 +2792,7 @@ struct Game::Impl {
         controls.dodgePressed = controls.dodgePressed || gamepad.dodgePressed;
         controls.boostHeld = controls.boostHeld || gamepad.boostHeld;
         controls.powerupPressed = controls.powerupPressed || gamepad.powerupPressed;
+        controls.setHeld = controls.setHeld || gamepad.setHeld;
         return controls;
     }
 
@@ -2782,6 +2832,11 @@ struct Game::Impl {
         point.initialLife = point.life;
         point.size = clamp(0.07F + speed * 0.007F, 0.11F, 0.27F);
         point.color = lastTouchTeam == 0 ? SKYBLUE : (lastTouchTeam == 1 ? ORANGE : GOLD);
+        if (thirdTouchBoostTimer > 0.0F) {
+            point.size *= 1.65F;
+            point.color = GOLD;
+            ballTrailTimer *= 0.45F;
+        }
         ballTrail.push_back(point);
         if (ballTrail.size() > 42) {
             ballTrail.erase(ballTrail.begin());
@@ -2842,7 +2897,12 @@ struct Game::Impl {
                 direction.z / horizontalLength * 25.5F};
             physics.setLinearVelocity(ball, launchVelocity);
             physics.setAngularVelocity(ball, {direction.z * 7.0F, 3.0F, -direction.x * 7.0F});
+            if (lastTouchTeam != car.team) teamTouches = {0, 0};
             lastTouchTeam = car.team;
+            setReceiver = -1;
+            thirdTouchBoostTimer = 0.0F;
+            serveInProgress = false;
+            tacticsTimer = 0.0F;
             activated = true;
             shake = std::max(shake, 0.58F);
         } else if (used == Powerup::Freezer && distance <= 22.0F && ballFreezeTimer <= 0.0F) {
@@ -2943,6 +3003,8 @@ struct Game::Impl {
     }
 
     void driveCar(Car &car, Controls controls, float deltaSeconds) {
+        car.setHeld = controls.setHeld;
+        car.boosting = false;
         if (car.respawnTimer > 0.0F) {
             return;
         }
@@ -2993,8 +3055,8 @@ struct Game::Impl {
         }
 
         const float planarSpeed = length2D(velocity);
-        const float turnFactor = clamp(0.36F + planarSpeed / 14.0F, 0.36F, 1.0F);
-        const float turnRate = 2.35F;
+        const float turnFactor = clamp(0.62F + planarSpeed / 19.0F, 0.62F, 1.0F);
+        const float turnRate = 2.65F;
         const Vec3 oldForward = forwardFromHeading(car.heading);
         const float forwardSpeed = velocity.x * oldForward.x + velocity.z * oldForward.z;
         const float steeringDirection = forwardSpeed < -0.5F || (std::abs(forwardSpeed) < 0.5F && controls.throttle < -0.1F) ? -1.0F : 1.0F;
@@ -3036,6 +3098,7 @@ struct Game::Impl {
             velocity.z *= coast;
         }
 
+        car.boosting = boosting;
         if (boosting) {
             if (academyActive) {
                 academyBoostUsed = true;
@@ -3167,7 +3230,9 @@ struct Game::Impl {
         }
         for (int team = 0; team < 2; ++team) {
             teamPlans[team] = planTeam(teamCars, team, predictedFlight, rotationStriker[team], difficulty == Difficulty::Pro,
-                receivePending && team == receivingTeam ? receivingCar : -1);
+                receivePending && team == receivingTeam ? receivingCar : setReceiver);
+            // A fourth touch is a fault. Rotate out instead of chasing a blocked shot.
+            if (teamTouches[team] == 3 && competitiveMode()) teamPlans[team].striker = -1;
             if (serveInProgress) {
                 const int assigned = team == servingTeam ? servingCar : receivingCar;
                 if (assigned >= 0 && isCarAvailable(assigned)) teamPlans[team].striker = assigned;
@@ -3217,10 +3282,16 @@ struct Game::Impl {
         const Vec3 landingTarget = predictedFlight.landing();
         const Vec3 contactTarget = teamPlans[car.team].intercept;
         const float teamDirection = car.team == 0 ? 1.0F : -1.0F;
-        const bool ballThreatensTeam = landingTarget.z * teamDirection > 0.35F;
+        const bool ballThreatensTeam = landingTarget.z * teamDirection > 0.35F && !predictedFlight.escaped;
+        const bool takingServe = serveInProgress && car.slot == servingCar;
+        const bool attacking = ballThreatensTeam && !serveInProgress && teamTouches[car.team] < 3;
         const int strikerSlot = strikerForTeam(car.team, landingTarget);
         const bool striker = strikerSlot == car.slot;
-        if (!striker || !ballThreatensTeam) car.aiShotCommitted = false;
+        if (!striker || !attacking) car.aiShotCommitted = false;
+        const bool receivingSet = setReceiver == car.slot && attacking;
+        const bool wantsSet = striker && attacking && teamTouches[car.team] < 2
+            && (teamTouches[car.team] == 1 || std::abs(landingTarget.z) > 5.5F
+                || std::abs(contactTarget.x) > 5.0F);
         const bool support = supportForTeam(car.team, strikerSlot, landingTarget) == car.slot;
         const int recoveryPad = !striker && !ballThreatensTeam && car.boost < 30.0F
             ? nearestAvailableBoostPad(carTransform.position, car.team)
@@ -3232,36 +3303,59 @@ struct Game::Impl {
             car.aiThinkTimer = pro ? 0.055F : 0.13F;
             Vec3 target{};
 
-            if (recoveryPad >= 0) {
+            if (serveInProgress && !takingServe) {
+                target = carTransform.position;
+            } else if (recoveryPad >= 0) {
                 target = BoostPadPositions[static_cast<std::size_t>(recoveryPad)];
-            } else if (serveInProgress && car.slot == servingCar) {
+            } else if (takingServe) {
                 target = ballTransform.position;
                 target.z += teamDirection * 0.45F;
-            } else if (ballThreatensTeam && striker) {
+            } else if (attacking && striker) {
                 target = contactTarget;
+                if (wantsSet || receivingSet) {
+                    // A low reception meets the ball later than an aerial block.
+                    target = landingTarget;
+                    if (predictedFlight.count > 6)
+                        target = predictedFlight.samples[predictedFlight.count - 6].position;
+                }
                 if (target.z * teamDirection < 0.8F) {
                     target = landingTarget;
                 }
-                // Get behind the predicted contact before driving through it toward the net.
-                // Steering determines the shot: no aimed velocity replacement after impact.
-                const bool behindBall = (carTransform.position.z - target.z) * teamDirection > 1.3F;
-                const bool aligned = std::abs(carTransform.position.x - target.x) < 2.2F;
-                if (behindBall && aligned) car.aiShotCommitted = true;
-                if ((carTransform.position.z - target.z) * teamDirection < -1.2F) car.aiShotCommitted = false;
-                target.z += teamDirection * (car.aiShotCommitted ? -1.0F : 2.0F);
-            } else {
-                const float laneSign = landingTarget.x >= 0.0F ? -1.0F : 1.0F;
-                if (support) {
-                    const Vec3 owner = strikerSlot >= 0 ? physics.transform(cars[strikerSlot].body).position : contactTarget;
-                    // Cover beside and behind the receiver; don't cut across their approach lane.
-                    const float lane = carTransform.position.x < owner.x ? -1.0F : 1.0F;
-                    target.x = clamp(owner.x + lane * 5.0F, -8.0F, 8.0F);
-                    target.z = teamDirection * (ballThreatensTeam
-                            ? clamp(std::max(std::abs(landingTarget.z), owner.z * teamDirection) + 4.0F, 11.5F, 19.0F)
-                            : 11.8F);
+                // Wait behind a high ball, then accelerate through contact. Driving
+                // straight to the landing point leaves no speed for the return.
+                const float depth = (carTransform.position.z - target.z) * teamDirection;
+                const float lateral = std::abs(carTransform.position.x - target.x);
+                const float runTime = clamp((depth - 1.5F) / 12.0F + 0.24F, 0.32F, 0.78F);
+                if (depth > 0.6F && lateral < 2.4F && predictedFlight.time < runTime)
+                    car.aiShotCommitted = true;
+                if (depth < -1.2F) car.aiShotCommitted = false;
+                const bool urgent = predictedFlight.time < 0.34F;
+                if (car.aiShotCommitted || urgent) {
+                    target.z -= teamDirection * (wantsSet ? 0.4F : 2.2F);
                 } else {
-                    target.x = laneSign * 6.5F;
-                    target.z = teamDirection * 17.2F;
+                    target.z += teamDirection * (wantsSet ? 3.1F : 4.6F);
+                }
+            } else {
+                if (!ballThreatensTeam || strikerSlot < 0) {
+                    // Spread across lanes while waiting for the opposition to hit.
+                    const int rank = car.slot - firstCarForTeam(car.team);
+                    const float lane = activeCarsPerTeam() == 2 ? (rank == 0 ? -1.0F : 1.0F)
+                        : static_cast<float>(rank - 1);
+                    target.x = lane * 5.6F + landingTarget.x * 0.18F;
+                    target.z = teamDirection * (lane == 0.0F ? 16.5F : 11.8F);
+                } else {
+                    // Split the two covering cars in 3v3, even when both start on one wing.
+                    const Vec3 owner = physics.transform(cars[strikerSlot].body).position;
+                    const int partner = teamPlans[car.team].support;
+                    const float partnerX = partner >= 0 ? physics.transform(cars[partner].body).position.x : owner.x;
+                    const float lane = partnerX < owner.x ? -1.0F : 1.0F;
+                    if (support) {
+                        target.x = clamp(owner.x * 0.35F + lane * 5.8F, -9.0F, 9.0F);
+                        target.z = teamDirection * clamp(std::abs(landingTarget.z) + 5.0F, 11.5F, 16.0F);
+                    } else {
+                        target.x = -lane * 6.5F;
+                        target.z = teamDirection * 17.2F;
+                    }
                 }
             }
 
@@ -3278,7 +3372,7 @@ struct Game::Impl {
                 }
             }
 
-            target.x = clamp(target.x, -10.2F, 10.2F);
+            target.x = clamp(target.x, -11.8F, 11.8F);
             target.z = car.team == 0
                 ? clamp(target.z, 1.5F, 20.1F)
                 : clamp(target.z, -20.1F, -1.5F);
@@ -3292,7 +3386,7 @@ struct Game::Impl {
         const TeamAvoidance avoidance = avoidTeammates(nearby, car.slot, car.aiTarget);
         car.aiYielding = avoidance.yielding;
         Vec3 safeTarget = avoidance.target;
-        safeTarget.x = clamp(safeTarget.x, -11.0F, 11.0F);
+        safeTarget.x = clamp(safeTarget.x, -11.8F, 11.8F);
         safeTarget.z = teamDirection * clamp(safeTarget.z * teamDirection, 1.5F, 20.1F);
         const Vec3 toTarget = subtract(safeTarget, carTransform.position);
         const float desiredHeading = std::atan2(toTarget.x, toTarget.z);
@@ -3300,7 +3394,13 @@ struct Game::Impl {
         const float distance = length2D(toTarget);
         Controls controls;
         controls.steer = clamp(difference * 1.9F, -1.0F, 1.0F);
-        if (distance < 0.75F) {
+        const bool liningUp = striker && attacking && !car.aiShotCommitted && predictedFlight.time > 0.34F;
+        if (!avoidance.yielding && ((liningUp && distance < 1.8F)
+            || (!striker && recoveryPad < 0 && distance < 1.6F))) {
+            controls.throttle = 0.0F;
+            const float netHeading = car.team == 0 ? Pi : 0.0F;
+            controls.steer = clamp(wrapAngle(netHeading - car.heading) * 3.5F, -1.0F, 1.0F);
+        } else if (distance < 0.75F) {
             controls.throttle = 0.0F;
             controls.steer = clamp(wrapAngle(std::atan2(ballTransform.position.x - carTransform.position.x,
                 ballTransform.position.z - carTransform.position.z) - car.heading) * 1.5F, -1.0F, 1.0F);
@@ -3314,8 +3414,9 @@ struct Game::Impl {
             const float approachSpeed = length2D(physics.linearVelocity(car.body));
             controls.throttle = clamp(distance / (3.0F + approachSpeed * 0.22F), 0.15F, 1.0F);
         }
+        controls.setHeld = wantsSet;
         controls.boostHeld = difficulty == Difficulty::Pro
-            && striker
+            && striker && (takingServe || (attacking && !wantsSet && predictedFlight.time < 0.65F))
             && distance > 3.8F
             && std::abs(difference) < 0.62F;
 
@@ -3323,7 +3424,8 @@ struct Game::Impl {
         const float horizontalBallDistance = length2D(toBall);
         const float jumpRange = difficulty == Difficulty::Pro ? 3.25F : 2.75F;
         controls.jumpPressed = striker
-            && (ballThreatensTeam || (serveInProgress && car.slot == servingCar))
+            && (takingServe || (attacking && !wantsSet && !receivingSet))
+            && (takingServe || car.jumpsUsed == 0)
             && horizontalBallDistance < jumpRange
             && ballTransform.position.y > 1.15F
             && ballTransform.position.y < (difficulty == Difficulty::Pro ? 4.9F : 3.9F)
@@ -3331,7 +3433,7 @@ struct Game::Impl {
             && toBall.z * teamDirection < 0.5F
             && car.jumpCooldown <= 0.0F;
         controls.dodgePressed = difficulty == Difficulty::Pro
-            && !serveInProgress
+            && attacking && !wantsSet
             && striker
             && car.jumpsUsed == 1
             && std::abs(difference) < 0.6F
@@ -3344,7 +3446,7 @@ struct Game::Impl {
             const Vector3 nose = Vector3RotateByQuaternion({0.0F, 0.0F, 1.0F}, toRay(carTransform.rotation));
             const float desiredPitch = striker && ballTransform.position.y > carTransform.position.y + 1.0F ? 0.45F : 0.0F;
             controls.throttle = clamp((nose.y - desiredPitch) * 2.2F, -1.0F, 1.0F);
-            controls.boostHeld = difficulty == Difficulty::Pro && striker && nose.y > 0.15F
+            controls.boostHeld = difficulty == Difficulty::Pro && striker && (takingServe || (attacking && !wantsSet)) && nose.y > 0.15F
                 && horizontalBallDistance < 6.0F && ballTransform.position.y > carTransform.position.y;
             // Choose dodge direction using the target, not the pitch stabilization input.
             if (controls.dodgePressed) controls.throttle = 1.0F;
@@ -3419,18 +3521,14 @@ struct Game::Impl {
                 ++matchAerialTouches[car.team];
                 if (academyActive && touchingCar == 0) academyAerialTouch = true;
             }
-            if (registerTeamTouch(car.team) == TouchResult::Fault && competitiveMode()) {
+            const TouchResult result = registerTeamTouch(car.team);
+            if (result == TouchResult::Fault && competitiveMode()) {
                 scorePoint(1 - car.team);
                 return;
             }
             const ContactImpact impact = physics.contactImpact(car.body, ball);
-            const Vec3 change = volleyVelocityChange(impact.normal, impact.closingSpeed,
-                physics.linearVelocity(car.body), physics.linearVelocity(ball));
-            physics.addImpulse(ball, {change.x * BallMass, change.y * BallMass, change.z * BallMass});
-            if (impact.closingSpeed > 2.0F && ballFreezeTimer <= 0.0F)
-                physics.setLinearVelocity(ball, controlledVolleyVelocity(
-                    {physics.transform(ball).position, physics.linearVelocity(ball)},
-                    difficulty == Difficulty::Rookie ? 10.44F : 18.0F));
+            playVolley(car, result, impact);
+            for (Car &other : cars) other.aiThinkTimer = 0.0F;
             advanceTeamRotation(car.team, touchingCar);
             tacticsTimer = 0.0F;
             const float strength = std::max(velocityChange, impact.closingSpeed);
@@ -3753,6 +3851,12 @@ struct Game::Impl {
         tickCarRespawns(FixedStep);
         tickBoostPads(FixedStep);
         tickPowerupSystem(FixedStep);
+        if (quickServe && serveInProgress && competitiveMode() && rallyTime < 0.8F) {
+            // Reuse the physical serve approach. Never spend a held power-up for the player.
+            Controls launch = aiControls(cars[servingCar], FixedStep);
+            launch.powerupPressed = false;
+            (servingCar == 0 ? controls : playerTwoControls) = launch;
+        }
         driveCar(cars[0], automatedPlayer && competitiveMode() ? aiControls(cars[0], FixedStep) : controls, FixedStep);
         if (academyActive) {
             academyFixedUpdate();
@@ -3776,7 +3880,6 @@ struct Game::Impl {
             applyRookieBallAssist();
             recordBallTrail();
             checkBallImpact(physics.linearVelocity(ball));
-            applyThirdTouchBoostIfCrossed();
             const Vec3 position = physics.transform(ball).position;
             if (!trainingReturnSuccessful && rallyTouches > 0
                 && previousBallZ > 0.0F && position.z <= 0.0F
@@ -3819,7 +3922,6 @@ struct Game::Impl {
         if (state != MatchState::Playing) {
             return;
         }
-        applyThirdTouchBoostIfCrossed();
         fastestBallSpeed = std::max(fastestBallSpeed, length(physics.linearVelocity(ball)));
         captureReplayFrame();
         previousBallZ = physics.transform(ball).position.z;
@@ -3828,6 +3930,12 @@ struct Game::Impl {
     }
 
     void countdownFixedUpdate(Controls controls, Controls playerTwoControls = {}) {
+        if (competitiveMode() && serveInProgress && cars[servingCar].human && !automatedPlayer) {
+            // Hold the server at the mark so an early throttle cannot run under the frozen toss.
+            Controls &server = servingCar == 0 ? controls : playerTwoControls;
+            quickServe = server.boostHeld;
+            server = {};
+        }
         tickCarRespawns(FixedStep);
         tickBoostPads(FixedStep);
         driveCar(cars[0], controls, FixedStep);
@@ -4855,13 +4963,35 @@ struct Game::Impl {
                 withAlpha(decalColor, opacity));
         }
 
-        constexpr std::array<Vector3, 4> wheelOffsets{
-            Vector3{-0.98F, -0.35F, -0.86F}, Vector3{0.98F, -0.35F, -0.86F},
-            Vector3{-0.98F, -0.35F, 0.86F}, Vector3{0.98F, -0.35F, 0.86F}};
-        for (Vector3 offset : wheelOffsets) {
-            const Vector3 wheelPosition = Vector3Add(position, Vector3RotateByQuaternion(offset, rotation));
-            DrawSphere(wheelPosition, 0.34F, withAlpha(wheelColor, opacity));
+        // Small, flat-shaded details share a car-local transform in every view.
+        rlPushMatrix();
+        rlTranslatef(position.x, position.y, position.z);
+        rlRotatef(angle * RAD2DEG, axis.x, axis.y, axis.z);
+        const float rear = -style.bodyScale.z * 0.5F;
+        const float track = style.bodyScale.x * 0.5F;
+        const float roof = style.cabinOffset.y + style.cabinScale.y * 0.5F;
+        const Color dark{16, 22, 37, opacity};
+        const Color steel{65, 82, 108, opacity};
+        DrawCube({0, roof, style.cabinOffset.z}, style.cabinScale.x + 0.04F, 0.06F, style.cabinScale.z,
+            withAlpha(scaledColor(paint, 1.18F), opacity));
+        DrawCube({0, roof + 0.034F, style.cabinOffset.z}, 0.37F, 0.018F, style.cabinScale.z, withAlpha(decalColor, opacity));
+        DrawCube({0, 0.01F, rear}, style.bodyScale.x - 0.05F, 0.58F, 0.10F, dark);
+        DrawCube({0, -0.26F, rear - 0.06F}, 1.84F, 0.12F, 0.16F, steel);
+        for (float side : {-1.0F, 1.0F}) {
+            DrawCube({side * 0.57F, 0.16F, rear - 0.055F}, 0.48F, 0.15F, 0.06F, Color{245, 36, 80, opacity});
+            DrawCube({side * 0.61F, 0.18F, rear - 0.09F}, 0.32F, 0.055F, 0.03F, Color{255, 193, 152, opacity});
+            DrawCube({side * 0.59F, 0.19F, -rear}, 0.45F, 0.13F, 0.08F, Color{201, 254, 255, opacity});
+            DrawCylinderEx({side * 0.29F, -0.10F, rear}, {side * 0.29F, -0.10F, rear - 0.17F}, 0.18F, 0.16F, 8, steel);
+            DrawCylinderEx({side * 0.29F, -0.10F, rear - 0.16F}, {side * 0.29F, -0.10F, rear - 0.18F}, 0.12F, 0.12F, 8, dark);
+            DrawCube({side * 0.88F, 0.85F, -1.36F}, 0.08F, 0.30F, 0.48F, dark);
+            for (float z : {-0.86F, 0.86F}) {
+                const auto axle = [&](float offset) { return Vector3{side * (track + offset), -0.16F, z}; };
+                DrawCylinderEx(axle(-0.10F), axle(0.23F), 0.36F, 0.36F, 12, dark);
+                DrawCylinderEx(axle(0.23F), axle(0.25F), 0.25F, 0.25F, 10, withAlpha(wheelColor, opacity));
+                DrawCylinderEx(axle(0.25F), axle(0.27F), 0.11F, 0.11F, 6, steel);
+            }
         }
+        rlPopMatrix();
 
         const Vector3 noseOffset = Vector3RotateByQuaternion({0.0F, 0.03F, 1.46F}, rotation);
         const Vector3 nosePosition = Vector3Add(position, noseOffset);
@@ -4898,6 +5028,18 @@ struct Game::Impl {
             car.spoilerColor,
             car.decalColor,
             true);
+        if (car.boosting) {
+            const Quaternion rotation = toRay(transform.rotation);
+            const float rear = -BodyStyles[car.bodyStyle].bodyScale.z * 0.5F - 0.19F;
+            const float flame = 1.55F + 0.32F * std::sin(totalTime * 50.0F);
+            for (float x : {-0.29F, 0.29F}) {
+                const auto exhaust = [&](float depth) {
+                    return Vector3Add(toRay(transform.position), Vector3RotateByQuaternion({x, -0.10F, rear - depth}, rotation));
+                };
+                DrawCylinderEx(exhaust(0), exhaust(flame * 0.72F), 0.14F, 0.01F, 8, RAYWHITE);
+                DrawCylinderEx(exhaust(0), exhaust(flame), 0.22F, 0.015F, 8, withAlpha(car.boostColor, 135));
+            }
+        }
     }
 
     void drawAcademyGhost() const {
@@ -4945,12 +5087,47 @@ struct Game::Impl {
         rlPushMatrix();
         rlTranslatef(position.x, position.y, position.z);
         rlRotatef(angle * RAD2DEG, axis.x, axis.y, axis.z);
-        DrawSphereWires({}, BallRadius + 0.012F, 6, 8, Color{135, 57, 35, 220});
+        // Three curved panel stripes stay attached to the ball as it spins.
+        for (int panel = 0; panel < 3; ++panel) {
+            Vector3 previous{};
+            for (int i = 0; i <= 22; ++i) {
+                const float latitude = Pi * (static_cast<float>(i) / 22.0F - 0.5F);
+                const float longitude = panel * 2.0F * Pi / 3.0F + 0.88F * std::sin(latitude);
+                const float radius = BallRadius * std::cos(latitude);
+                const Vector3 p{radius * std::cos(longitude), BallRadius * std::sin(latitude), radius * std::sin(longitude)};
+                if (i > 0) {
+                    DrawCylinderEx(previous, p, 0.054F, 0.054F, 5, Color{34, 42, 66, 255});
+                    DrawCylinderEx({previous.z, previous.y, -previous.x}, {p.z, p.y, -p.x}, 0.095F, 0.095F, 5, RAYWHITE);
+                }
+                previous = p;
+            }
+        }
         rlPopMatrix();
     }
 
     void drawBall() const {
         drawBallTransform(physics.transform(ball));
+        if (thirdTouchBoostTimer > 0.0F && ballFreezeTimer <= 0.0F && state == MatchState::Playing) {
+            const Vector3 center = toRay(physics.transform(ball).position);
+            const Vector3 direction = Vector3Normalize(toRay(physics.linearVelocity(ball)));
+            if (Vector3Length(direction) > 0.5F) {
+                const Vector3 axis = Vector3Normalize(Vector3Perpendicular(direction));
+                const Vector3 up = Vector3CrossProduct(direction, axis);
+                // Twin corkscrews trace the shot direction, even in split screen.
+                for (float side : {-1.0F, 1.0F}) {
+                    Vector3 previous = center;
+                    for (int i = 0; i <= 14; ++i) {
+                        const float t = i / 14.0F;
+                        const float angle = totalTime * 12.0F - t * 4.5F;
+                        const float radius = side * (1.22F - t * 0.85F);
+                        const Vector3 radial = Vector3Add(Vector3Scale(axis, std::cos(angle)), Vector3Scale(up, std::sin(angle)));
+                        const Vector3 p = Vector3Add(center, Vector3Add(Vector3Scale(radial, radius), Vector3Scale(direction, -t * 3.8F)));
+                        if (i > 0) DrawCylinderEx(previous, p, 0.075F * (1.0F - t) + 0.01F, 0.075F * (1.0F - t), 5, i < 5 ? RAYWHITE : GOLD);
+                        previous = p;
+                    }
+                }
+            }
+        }
         if (ballFreezeTimer > 0.0F) {
             const Vector3 position = toRay(physics.transform(ball).position);
             const float pulse = 0.08F + 0.08F * std::sin(totalTime * 12.0F);
@@ -5017,6 +5194,17 @@ struct Game::Impl {
         const float landingTime = ballLandingTime();
         const Vec3 landing = predictedFlight.landing();
         Color sideColor = landing.z >= 0.0F ? SKYBLUE : ORANGE;
+        if (competitiveMode() && setReceiver >= 0 && landing.z > 0.0F) {
+            if (teamTouches[0] == 2) sideColor = GOLD;
+            // Point down the run-up lane, stopping short of the landing reticle.
+            for (int i = 0; i < 3; ++i) {
+                const float z = landing.z + 2.0F + i * 1.15F;
+                const float w = 0.6F + i * 0.15F;
+                const Color color = withAlpha(sideColor, static_cast<unsigned char>(170 + 75 * std::sin(totalTime * 9.0F + i)));
+                for (float side : {-1.0F, 1.0F})
+                    DrawCylinderEx({landing.x, 0.09F, z}, {landing.x + side * w, 0.09F, z + 0.55F}, 0.09F, 0.09F, 5, color);
+            }
+        }
         if ((gameMode == GameMode::TargetChallenge
                 || (academyActive && academyLesson == AcademyLesson::TargetLanding))
             && trainingReturnSuccessful) {
@@ -5405,6 +5593,21 @@ struct Game::Impl {
         DrawRectangle(static_cast<int>(ballPoint.x) - 3, static_cast<int>(ballPoint.y) - 3, 7, 7, GOLD);
     }
 
+    void drawTouchMeter(int team) const {
+        const int count = teamTouches[team];
+        const int x = team == 0 ? 298 : ScreenWidth - 412;
+        const Color accent = team == 0 ? SKYBLUE : ORANGE;
+        const char *label = count == 3 ? "LIMIT" : (count == 2 ? "POWER READY" : "TOUCHES");
+        DrawText(label, x + (112 - MeasureText(label, 15)) / 2, 18, 15, count >= 2 ? GOLD : accent);
+        for (int i = 0; i < 3; ++i) {
+            const int left = x + 39 * i;
+            const Color color = i == 2 ? GOLD : accent;
+            DrawRectangle(left, 48, 34, 12, i < count ? color : Color{48, 62, 81, 255});
+            if (i == 2 && count == 2)
+                DrawRectangleLines(left, 48, 34, 12, withAlpha(GOLD, static_cast<unsigned char>(180 + 75 * std::sin(totalTime * 10.0F))));
+        }
+    }
+
     void drawHud() const {
         DrawRectangle(0, 0, ScreenWidth, 82, Color{9, 14, 24, 230});
         DrawRectangle(ScreenWidth / 2 - 142, 12, 284, 58, Color{24, 34, 52, 245});
@@ -5416,7 +5619,8 @@ struct Game::Impl {
             drawCentered("TARGET RUN", 28, 27, GOLD);
         } else {
             DrawText(TextFormat("%d", score[0]), ScreenWidth / 2 - 92, 17, 42, SKYBLUE);
-            DrawText("-", ScreenWidth / 2 - 7, 20, 36, LIGHTGRAY);
+            drawTouchMeter(0);
+            drawTouchMeter(1);
             DrawText(TextFormat("%d", score[1]), ScreenWidth / 2 + 66, 17, 42, ORANGE);
         }
 
@@ -5435,13 +5639,17 @@ struct Game::Impl {
             const int seconds = static_cast<int>(std::ceil(matchTime));
             timerText = TextFormat("%d:%02d", seconds / 60, seconds % 60);
         }
-        drawCentered(timerText, 88, 26, overtime ? GOLD : RAYWHITE);
+        if (competitiveMode())
+            drawCenteredFitted(timerText, ScreenWidth / 2, 28, 108, 26, 13, overtime || matchTime <= 10.0F ? GOLD : RAYWHITE);
+        else
+            drawCentered(timerText, 88, 26, RAYWHITE);
         if (state == MatchState::Playing && gameMode == GameMode::TargetChallenge) {
             DrawRectangle(ScreenWidth / 2 - 92, 121, 184, 30, Color{9, 14, 24, 210});
             drawCentered(TextFormat("COMBO  x%d", challengeCombo), 126, 18, challengeCombo > 1 ? GOLD : RAYWHITE);
         } else if (state == MatchState::Playing && rallyTouches > 0) {
-            DrawRectangle(ScreenWidth / 2 - 76, 121, 152, 30, Color{9, 14, 24, 210});
-            drawCentered(TextFormat("RALLY  %d", rallyTouches), 126, 18, GOLD);
+            const int y = competitiveMode() ? 82 : 121;
+            DrawRectangle(ScreenWidth / 2 - 76, y, 152, 30, Color{9, 14, 24, 210});
+            drawCentered(TextFormat("RALLY  %d", rallyTouches), y + 5, 18, GOLD);
         }
         if (state == MatchState::Playing || (state == MatchState::ServeCountdown && gameMode == GameMode::Training && !academyActive)) {
             if (academyActive) {
@@ -5477,13 +5685,6 @@ struct Game::Impl {
                 DrawText(targetFeed.c_str(), 34, 123, fittedFontSize(targetFeed, 228, 15, 12), SKYBLUE);
                 DrawRectangle(ScreenWidth - 210, 116, 186, 30, Color{9, 14, 24, 210});
                 DrawText(TextFormat("SCORE %04d", challengeScore), ScreenWidth - 194, 123, 17, GOLD);
-            } else {
-                DrawRectangle(24, 116, 166, 30, Color{9, 14, 24, 210});
-                DrawText(TextFormat("BLUE TOUCHES %d/3", teamTouches[0]), 34, 123, 15,
-                    teamTouches[0] == 3 ? GOLD : SKYBLUE);
-                DrawRectangle(ScreenWidth - 190, 116, 166, 30, Color{9, 14, 24, 210});
-                DrawText(TextFormat("ORANGE %d/3", teamTouches[1]), ScreenWidth - 177, 123, 15,
-                    teamTouches[1] == 3 ? GOLD : ORANGE);
             }
         }
         if (state == MatchState::Playing && competitiveMode() && gameMode != GameMode::LocalCoop) {
@@ -5492,9 +5693,14 @@ struct Game::Impl {
                 teamBoost += TextFormat("   P%d %03d", index + 1,
                     static_cast<int>(std::ceil(cars[index].boost)));
             }
-            DrawRectangle(24, 153, gameMode == GameMode::ThreeVsThree ? 286 : 210, 28, Color{9, 14, 24, 205});
-            DrawRectangle(24, 153, 5, 28, SKYBLUE);
-            DrawText(teamBoost.c_str(), 38, 160, 14, Color{190, 211, 226, 255});
+            DrawRectangle(24, 116, gameMode == GameMode::ThreeVsThree ? 286 : 210, 28, Color{9, 14, 24, 205});
+            DrawRectangle(24, 116, 5, 28, SKYBLUE);
+            DrawText(teamBoost.c_str(), 38, 123, 14, Color{190, 211, 226, 255});
+            if (teamPlans[0].striker == 0 && teamPlans[0].threatened && !serveInProgress && teamTouches[0] < 2) {
+                const std::string setHint = cars[0].setHeld ? "SETTING" : "HOLD " + keyName(boundKey(BindAction::Set)) + " / RB TO SET";
+                DrawRectangle(24, 149, 210, 28, Color{9, 14, 24, 205});
+                DrawText(setHint.c_str(), 38, 156, fittedFontSize(setHint, 184, 14, 11), cars[0].setHeld ? GOLD : SKYBLUE);
+            }
         }
         if (state == MatchState::Playing && gameMode == GameMode::TargetChallenge
             && trainingReturnSuccessful && !trainingBallHasTouchedGround) {
@@ -5529,12 +5735,10 @@ struct Game::Impl {
                     ? (difficulty == Difficulty::Pro ? "FEED: PRO [2]" : "FEED: ROOKIE [1]")
                     : (difficulty == Difficulty::Pro ? "AI: PRO [2]" : "AI: ROOKIE [1]"));
             DrawText(difficultyLabel.c_str(), 24, 50, 16, Color{180, 196, 215, 255});
-            DrawText(
-                difficulty == Difficulty::Pro ? "BALL SPEED: REGULAR" : "BALL SPEED: LEARNING",
-                ScreenWidth - 224,
-                50,
-                16,
-                Color{180, 196, 215, 255});
+            const char *speedLabel = competitiveMode()
+                ? TextFormat("BALL   %03d KM/H", static_cast<int>(length(physics.linearVelocity(ball)) * 3.6F))
+                : (difficulty == Difficulty::Pro ? "BALL SPEED: REGULAR" : "BALL SPEED: LEARNING");
+            DrawText(speedLabel, ScreenWidth - MeasureText(speedLabel, 16) - 24, 50, 16, Color{180, 196, 215, 255});
         }
         DrawText(activeArena().name, 24, 91, 15, withAlpha(activeArena().accent, 225));
         if (academyActive && state == MatchState::Playing && !academyBestGhost.empty()) {
@@ -5600,7 +5804,7 @@ struct Game::Impl {
         const bool demolitionReady = cars[0].respawnTimer <= 0.0F
             && length2D(playerVelocity) >= DemolitionSpeedThreshold;
         DrawText(
-            TextFormat("SPEED %03d", static_cast<int>(length(playerVelocity) * 11.0F)),
+            TextFormat("%03d KM/H", static_cast<int>(length(playerVelocity) * 3.6F)),
             meterX + meterWidth + 22,
             meterY - 1,
             17,
@@ -5623,11 +5827,20 @@ struct Game::Impl {
                 15,
                 jumpsRemaining > 0 ? SKYBLUE : GOLD);
         }
+        if (competitiveMode() && gameMode != GameMode::LocalCoop)
+            DrawRectangle(ScreenWidth - 258, ScreenHeight - 98, 234, 91, Color{7, 12, 22, 190});
         if (state == MatchState::Playing
             && (gameMode == GameMode::Match || gameMode == GameMode::ThreeVsThree)) {
             const Vec3 landingTarget = predictedFlight.landing();
             const int striker = strikerForTeam(0, landingTarget);
-            if (gameMode == GameMode::ThreeVsThree) {
+            if (teamTouches[0] == 3) {
+                DrawText("LET IT GO", ScreenWidth - 189, ScreenHeight - 58, 16, GOLD);
+            } else if (landingTarget.z > 0.0F && (setReceiver >= 0 || teamTouches[0] == 2)) {
+                const bool power = teamTouches[0] == 2;
+                const char *call = striker == 0 ? (power ? "YOUR POWER SHOT" : "YOUR BALL")
+                    : (power ? "PARTNER SHOOTING" : "PARTNER RECEIVING");
+                DrawText(call, ScreenWidth - 222, ScreenHeight - 58, 16, striker == 0 ? GOLD : SKYBLUE);
+            } else if (gameMode == GameMode::ThreeVsThree) {
                 const int support = supportForTeam(0, striker, landingTarget);
                 const char *role = striker == 0 ? "YOU: STRIKER" : (support == 0 ? "YOU: SETTER" : "YOU: BACK COVER");
                 DrawText(role, ScreenWidth - 204, ScreenHeight - 58, 16,
@@ -5692,9 +5905,10 @@ struct Game::Impl {
             DrawText(cameraMode == CameraMode::Ball ? "BALL CAM" : "CAR CAM", 38, 197, 18, GOLD);
         }
         if (touchNoticeTimer > 0.0F) {
-            const int noticeX = gameMode == GameMode::LocalCoop ? ScreenWidth / 2 - 188 : 24;
-            const int noticeY = gameMode == GameMode::LocalCoop ? 153 : 230;
-            DrawRectangle(noticeX, noticeY, 376, 34, Color{7, 12, 22, 210});
+            const int width = std::min(376, MeasureText(touchNotice.c_str(), 16) + 24);
+            const int noticeX = gameMode == GameMode::LocalCoop ? (ScreenWidth - width) / 2 : 24;
+            const int noticeY = gameMode == GameMode::LocalCoop ? 117 : 230;
+            DrawRectangle(noticeX, noticeY, width, 34, Color{7, 12, 22, 210});
             DrawText(touchNotice.c_str(), noticeX + 12, noticeY + 9, fittedFontSize(touchNotice, 352, 16, 13),
                 thirdTouchBoostTimer > 0.0F ? GOLD : RAYWHITE);
         }
@@ -5921,8 +6135,8 @@ struct Game::Impl {
             const std::string label = std::string(BindingLabels[index]) + "   [ " + keyName(bindings[index]) + " ]";
             drawCompactMenuRow(label, static_cast<int>(index), controlsMenuIndex, rowX, rowStart + static_cast<int>(index) * rowStep, rowWidth);
         }
-        drawCompactMenuRow("RESET DEFAULTS", static_cast<int>(BindingCount), controlsMenuIndex, rowX, 526, rowWidth);
-        drawCompactMenuRow("BACK", static_cast<int>(BindingCount) + 1, controlsMenuIndex, rowX, 566, rowWidth);
+        drawCompactMenuRow("RESET DEFAULTS", static_cast<int>(BindingCount), controlsMenuIndex, rowX, 555, rowWidth);
+        drawCompactMenuRow("BACK", static_cast<int>(BindingCount) + 1, controlsMenuIndex, rowX, 593, rowWidth);
 
         DrawRectangle(684, 132, 522, 448, Color{12, 21, 35, 238});
         DrawRectangle(684, 132, 6, 448, ORANGE);
@@ -5939,7 +6153,8 @@ struct Game::Impl {
         DrawText("Toggle camera", 760, 401, 18, RAYWHITE);
         DrawText("LB", 718, 441, 17, Color{215, 95, 255, 255});
         DrawText("Use Power Volley ability", 760, 441, 18, RAYWHITE);
-        DrawText("MENU ACCESS", 718, 486, 17, SKYBLUE);
+        DrawText("RB", 718, 481, 17, SKYBLUE);
+        DrawText("Hold to set to a teammate", 760, 481, 18, RAYWHITE);
         DrawText("D-pad + A select / B back / Start pause", 718, 515, 17, RAYWHITE);
         DrawText("F1 help, F11 fullscreen, Enter reserved.", 718, 551, 15, Color{164, 185, 205, 255});
 
@@ -6066,7 +6281,8 @@ struct Game::Impl {
             ScreenWidth / 2, 518, 600, 18, 15, Color{196, 213, 228, 255});
         drawCenteredFitted(keyName(boundKey(BindAction::Restart)) + " reset   TAB feeds / Academy skip   G PB ghost",
             ScreenWidth / 2, 546, 600, 17, 14, Color{196, 213, 228, 255});
-        drawCentered("3 TEAM TOUCHES = POWER  /  4TH TOUCH = FAULT", 570, 15, GOLD);
+        drawCenteredFitted("HOLD " + keyName(boundKey(BindAction::Set)) + " / RB TO SET    3RD HIT POWERS UP    4TH IS A FAULT",
+            ScreenWidth / 2, 570, 600, 15, 13, GOLD);
         drawCentered("GOLD PADS: FULL / 10S   SMALL PADS: +28 / 4S", 593, 14, SKYBLUE);
         drawCentered("F11 / ALT+ENTER FULLSCREEN    F1 TO CLOSE", 618, 16, Color{176, 199, 219, 255});
     }
@@ -6172,7 +6388,8 @@ struct Game::Impl {
             drawCentered("L LOCKS THE SHOT / TAB CHANGES FEED / D-PAD RIGHT LOCKS, UP CHANGES, DOWN RETRIES", 527, 15, Color{176, 199, 219, 255});
         } else {
             drawCentered("TIP: " + keyName(boundKey(BindAction::Jump)) + " TWICE, TILT NOSE-UP WITH " + keyName(boundKey(BindAction::Reverse)) + ", THEN BOOST", 494, 17, SKYBLUE);
-            drawCentered("USE UP TO 3 TEAM TOUCHES FOR A POWERED RETURN  /  4TH IS A FAULT", 527, 16, Color{176, 199, 219, 255});
+            drawCentered("HOLD " + keyName(boundKey(BindAction::Set)) + " / RB TO SET   /   THIRD TOUCH POWERS YOUR SHOT   /   FOURTH IS A FAULT",
+                527, 16, Color{176, 199, 219, 255});
         }
     }
 
@@ -6228,12 +6445,15 @@ struct Game::Impl {
                     : (gameMode == GameMode::TargetChallenge
                             ? std::string("SHOT ") + std::to_string(trainingAttempts) + "  /  " + currentTrainingFeedName()
                             : (servingTeam == 0
-                                ? (servingCar == 0 ? "YOU SERVE  /  HIT THE TOSS" : "TEAMMATE SERVES  /  COVER")
+                                ? (servingCar == 0 ? "YOU SERVE" : (gameMode == GameMode::LocalCoop ? "P2 SERVES" : "TEAMMATE SERVES  /  COVER"))
                                 : (receivingCar == 0 ? "YOU RECEIVE FIRST  /  TEAMMATE COVERS"
                                     : (gameMode == GameMode::LocalCoop ? "P2 RECEIVES FIRST  /  P1 COVERS" : "TEAMMATE RECEIVES FIRST  /  YOU COVER"))));
                 drawCenteredFitted(serveMessage, ScreenWidth / 2, 394, countdownWidth - 42, 21, 16,
                     Color{224, 233, 242, 255});
-                if (gameMode == GameMode::Training) {
+                if (competitiveMode() && cars[servingCar].human) {
+                    drawCenteredFitted(quickServe ? "QUICK SERVE READY" : "HOLD BOOST FOR QUICK SERVE",
+                        ScreenWidth / 2, 426, countdownWidth - 42, 18, 15, quickServe ? GOLD : SKYBLUE);
+                } else if (gameMode == GameMode::Training) {
                     drawCenteredFitted(keyName(boundKey(BindAction::Restart)) + " RESET SERVE",
                         ScreenWidth / 2, 426, countdownWidth - 42, 18, 15, SKYBLUE);
                 }
@@ -6367,10 +6587,11 @@ struct Game::Impl {
                 DrawText(careerUnlockNotice.c_str(), recordX + 17, 134, 13, Color{184, 205, 221, 255});
             }
         } else if (state == MatchState::Playing && serveInProgress && competitiveMode()) {
-            DrawRectangle(ScreenWidth / 2 - 225, 168, 450, 52, Color{7, 12, 22, 220});
-            drawCenteredFitted(servingCar == 0 ? "SERVE LIVE  /  HIT THE BALL" : "SERVE LIVE  /  AI APPROACHING",
-                ScreenWidth / 2, 183, 414, 21, 16, GOLD);
-        } else if (state == MatchState::Playing && rallyTime < 0.48F) {
+            DrawRectangle(ScreenWidth / 2 - 164, 82, 328, 34, Color{7, 12, 22, 220});
+            drawCenteredFitted(quickServe ? "QUICK SERVE" : (cars[servingCar].human
+                    ? (servingCar == 0 ? "YOUR SERVE  /  HIT THE TOSS" : "P2 SERVE  /  HIT THE TOSS") : "SERVE LIVE"),
+                ScreenWidth / 2, 89, 308, 18, 15, GOLD);
+        } else if (state == MatchState::Playing && practiceMode() && rallyTime < 0.48F) {
             drawCentered("GO!", 210, 66, GOLD);
         }
 
@@ -6686,6 +6907,8 @@ struct Game::Impl {
                     multiplayerTestRun = true;
                     menuPage = MenuPage::Main;
                     activeArenaIndex = 2;
+                    bodyColorIndex = 0;
+                    applyPlayerCustomization();
                     startMatch(GameMode::LocalCoop);
                     state = MatchState::Playing;
                     serveInProgress = false;
@@ -6844,16 +7067,14 @@ struct Game::Impl {
                     const bool firstTouch = registerTeamTouch(0) == TouchResult::Normal;
                     const bool secondTouch = registerTeamTouch(0) == TouchResult::Normal;
                     const bool thirdTouch = registerTeamTouch(0) == TouchResult::PowerReady;
-                    previousBallZ = 0.25F;
-                    physics.setTransform(ball, {0.0F, 3.2F, -0.25F}, {});
-                    physics.setLinearVelocity(ball, {0.0F, 0.0F, -10.0F});
-                    applyThirdTouchBoostIfCrossed();
-                    const bool boostApplied = length(physics.linearVelocity(ball)) > 11.9F
-                        && pendingThirdTouchBoostTeam == -1;
+                    const bool boostApplied = powerShotVelocity({0.0F, 0.0F, -10.0F}, false).z < -11.9F
+                        && thirdTouchBoostTimer > 0.0F;
                     const bool fourthFault = registerTeamTouch(0) == TouchResult::Fault;
                     touchRulePassed = firstTouch && secondTouch && thirdTouch && boostApplied && fourthFault;
+                    physics.setTransform(ball, {0.0F, 4.8F, 3.0F}, {});
+                    physics.setLinearVelocity(ball, {0.0F, 3.0F, -14.0F});
                     teamTouches = {3, 0};
-                    touchNotice = "THREE TOUCH POWER!";
+                    touchNotice = "BLUE POWER SHOT";
                     touchNoticeTimer = 5.0F;
                     thirdTouchBoostTimer = 5.0F;
                 }

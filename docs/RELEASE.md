@@ -2,9 +2,9 @@
 
 ## Product decision
 
-The primary release should be a portable Windows download: one versioned ZIP containing `RocketVolley.exe`, adjacent MSVC runtime DLLs, the player README, and documentation. Players extract it and run the executable; there is no installer, account, launcher, or admin requirement. Build a Release configuration and run `cmake --build build-release --target package_windows`; CPack emits `RocketVolley-0.13-windows-x64.zip` plus a SHA-256 checksum. Publish that exact asset on a GitHub Release first, with itch.io as an optional second storefront. GitHub supports stable `releases/latest` download links and keeps versioned assets attached to each release.
+The primary release should be a portable Windows download: one versioned ZIP containing `RocketVolley.exe`, adjacent MSVC runtime DLLs, the player README, and documentation. Players extract it and run the executable; there is no installer, account, launcher, or admin requirement. Build a Release configuration and run `cmake --build build-release --target package_windows`; CPack emits `RocketVolley-0.14-windows-x64.zip` plus a SHA-256 checksum. Publish that exact asset on a GitHub Release first, with itch.io as an optional second storefront. GitHub supports stable `releases/latest` download links and keeps versioned assets attached to each release.
 
-The `.github/workflows/release.yml` workflow now performs that release automatically when `main` or `master` is pushed, on a matching version tag such as `v0.13`, or from **Actions > Windows Release > Run workflow**. Branch pushes publish the version declared in CMake, while tag and manual runs must match it exactly. The job uses the `windows-2022` runner required by the Visual Studio 2022 generator, builds the x64 Release executable, runs the headless gameplay-logic, save-failure, Jolt simulation, protocol and package-verifier tests (the hosted runner has no OpenGL context for the optional graphical smoke test), verifies the ZIP checksum, required files, adjacent runtime DLLs and identity of the tested executable, keeps a 14-day workflow artifact, and publishes or refreshes the permanent GitHub Release assets.
+The `.github/workflows/release.yml` workflow now performs that release automatically when `main` or `master` is pushed, on a matching version tag such as `v0.14`, or from **Actions > Windows Release > Run workflow**. Branch pushes publish the version declared in CMake, while tag and manual runs must match it exactly. The job uses the `windows-2022` runner required by the Visual Studio 2022 generator, builds the x64 Release executable, runs the headless gameplay-logic, save-failure, Jolt simulation, protocol and package-verifier tests (the hosted runner has no OpenGL context for the optional graphical smoke test), verifies the ZIP checksum, required files, adjacent runtime DLLs and identity of the tested executable, keeps a 14-day workflow artifact, and publishes or refreshes the permanent GitHub Release assets.
 
 ## Can this become online multiplayer?
 
@@ -35,7 +35,7 @@ cmake -S . -B build-release -DBUILD_TESTING=ON
 cmake --build build-release --config Release --parallel 4
 ctest --test-dir build-release -C Release -L headless --no-tests=error --output-on-failure
 cmake --build build-release --config Release --target package_windows
-powershell -NoProfile -ExecutionPolicy Bypass -File tools/VerifyPackage.ps1 -Archive build-release/RocketVolley-0.13-windows-x64.zip -Executable build-release/Release/RocketVolley.exe
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/VerifyPackage.ps1 -Archive build-release/RocketVolley-0.14-windows-x64.zip -Executable build-release/Release/RocketVolley.exe
 ```
 
 The executable path above assumes a Visual Studio multi-configuration build. On a machine with working graphics/audio, additionally run `ctest --test-dir build-release -C Release -R rocket_volley_smoke --output-on-failure`. Hosted CI intentionally uses only the headless label.
@@ -63,4 +63,11 @@ Audio / Comfort is available from the main menu and via F2 / gamepad Y while pau
 - Shared hard-clear range control preserves shot direction/lift while reducing immediate overshoots. Trees, stands and cage panels fade independently per camera when blocking player/ball sightlines.
 - Windows Release build and all six local tests passed; dependency-free tests passed 3/3. Screenshot inspection covers actual window resize and foreground obstruction. CI still selects only headless tests. No save/protocol migration or dependency change was introduced.
 
-Before public acceptance, check physical fullscreen round-trips, keyboard/gamepad handling, human + AI rallies and next-touch behavior, hard clears/spikes, moving-camera transparency, and launch from an extracted ZIP on clean Windows. Bots do not yet plan deliberate human-targeted sets/passes. Automated scripted play is not a substitute for this acceptance pass.
+Before public acceptance, check physical fullscreen round-trips, keyboard/gamepad handling, human + AI rallies and next-touch behavior, hard clears/spikes, moving-camera transparency, and launch from an extracted ZIP on clean Windows. In 0.13 bots did not yet plan deliberate sets to human players. Automated scripted play is not a substitute for this acceptance pass.
+
+## Team play (0.14)
+
+- Hold boost through the countdown as the server to use the same physical serve approach as the bots. Release before the toss for manual control.
+- Hold F or RB at contact to set to an available teammate. The keyboard action is rebindable. Local input packets use the previously unused flag bit 4 for this action.
+- Touch three adds up to 25% horizontal speed on impact. The ball keeps its heading and lift. The normal range and difficulty limits still apply.
+- Bots time their approach, split coverage and rotate away after touch three. The scoreboard tracks touches and signals when a power shot is ready.

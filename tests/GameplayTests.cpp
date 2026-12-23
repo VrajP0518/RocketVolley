@@ -43,6 +43,24 @@ int main() {
     invalidSnapshot.state = 3;
     invalidSnapshot.matchTime = -1.0F;
     check(!net::decodeWorldSnapshot(net::encodeWorldSnapshot(invalidSnapshot)), "negative snapshot clock rejected");
+    const Vec3 power = powerShotVelocity({6.0F, 4.0F, -8.0F}, false);
+    check(power.x == 7.5F && power.y == 4.0F && power.z == -10.0F,
+        "power shot adds 25 percent horizontal speed without changing heading or lift");
+    check(powerShotVelocity({0.0F, 0.0F, 17.0F}, false).z == 18.0F
+        && powerShotVelocity({0.0F, 0.0F, -31.0F}, true).z == -31.0F
+        && powerShotVelocity({0.0F, 12.0F, 0.0F}, true).y == 12.0F,
+        "power respects Rookie limit, preserves faster Pro shots and never redirects a vertical hit");
+    for (bool pro : {false, true}) {
+        for (int team : {0, 1}) {
+            const float side = team == 0 ? 1.0F : -1.0F;
+            const Vec3 start{-3.0F, 1.8F, 8.0F * side};
+            const Vec3 set = setVelocity(start, {4.0F, 0.5F, 12.0F * side}, team, pro);
+            const BallFlight pass = predictBallFlight({start, set}, pro ? 18.0F : 10.44F, 0.82F);
+            check(pass.landed && pass.time > 1.4F && std::abs(pass.landing().x - 4.0F) < 0.8F
+                && std::abs(pass.landing().z * side - 7.5F) < 0.6F,
+                "set drops ahead of teammate on the correct half with a playable run-up");
+        }
+    }
     InputEdges edges;
     check(volleyLift({0.0F, 0.4F, 0.9F}, 12.0F, 3.0F) > 5.0F,
         "committed bumper hit receives shared upward lift");

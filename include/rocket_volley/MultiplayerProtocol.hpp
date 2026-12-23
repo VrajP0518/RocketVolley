@@ -24,6 +24,7 @@ enum InputFlags : std::uint8_t {
     DodgePressed = 1U << 1U,
     BoostHeld = 1U << 2U,
     PowerupPressed = 1U << 3U,
+    SetHeld = 1U << 4U,
 };
 
 struct PlayerInputPacket {

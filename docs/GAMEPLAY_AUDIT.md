@@ -188,3 +188,18 @@ The real-Jolt teammate-blocking regression initially failed with detouring/coast
 Final 0.13 verification: Windows Release build succeeded; **6/6 CTests passed in 24.51 seconds**, including the local graphical smoke test; the explicit dependency-free configuration passed **3/3 in 2.57 seconds**. The portable ZIP passed checksum, layout, adjacent-runtime and tested-executable verification. Its extracted executable passed both `--protocol-test` and `--headless-test` with exit code 0. The smoke test resized the actual window to 960x800 and checked the resizable flag. Resized and split-screen foreground-obstruction screenshots were inspected; the HUD remains inside the letterboxed canvas and player/ball are visible through foreground scenery. This is automated rendering and screenshot inspection, not hands-on play. Use cases UC-20 through UC-24 are in [USE_CASES.md](USE_CASES.md).
 
 Manual acceptance still required: F11/Alt+Enter enter/exit on the player's monitor/DPI setup; A/D, reverse, aerial and dodge feel with keyboard/controller; human + AI first/second-touch rallies; hard clears and intentional spikes on both difficulties; moving along trees/stands in both cameras and split-screen. Bots do not yet deliberately construct set/spike combinations or aim passes to a human. Avoidance cannot guarantee no collision in every crowded aerial scramble. Transparency changes immediately rather than fading over time, and the scalable canvas does not add native 4K detail. Clean-machine package launch and hosted Actions execution remain unverified locally.
+
+## December 23 team play (0.14)
+
+The set control supersedes the 0.13 passing limitation. It works on the first two team touches for bots and humans. A qualifying car contact launches a single assisted lob in front of an available teammate. Flight remains physical. If nobody is in range and upright, the normal impact applies. Power now acts at the third contact instead of at the net.
+
+The same four seeded 60-second Jolt scenarios ran before and after the changes. Exchanges count changes of touching team. A set between teammates adds a touch but no exchange.
+
+| Match | Exchanges before / after | Longest rally in touches before / after | Power shots after |
+| --- | --- | --- | --- |
+| Rookie 2v2 | 7 / 8 | 4 / 8 | 5 |
+| Rookie 3v3 | 4 / 7 | 5 / 5 | 2 |
+| Pro 2v2 | 4 / 9 | 4 / 12 | 6 |
+| Pro 3v3 | 3 / 9 | 4 / 7 | 6 |
+
+All six Windows Release tests passed. The simulation includes a player pass returned by an AI partner, quick serves from both split-screen slots, instant power and possession reset. Scripted screenshots cover the updated controls, arcade graphics and HUD. Hands-on control feel, human difficulty balance and clean-machine launch remain unverified.

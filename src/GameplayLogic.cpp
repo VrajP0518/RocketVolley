@@ -167,7 +167,9 @@ TeamPlan planTeam(const std::array<TeamCar, 6> &cars, int team, const BallFlight
             const float toward = distance > 0.01F ? (car.velocity.x * offset.x + car.velocity.z * offset.z) / distance : 0.0F;
             const float speed = pro && car.boost > 12.0F ? 19.0F : 12.0F;
             const float eta = std::max(0.0F, distance - 1.65F) / speed
-                + std::abs(angle) * 0.22F + std::max(0.0F, 6.0F - toward) * 0.018F;
+                + std::min(std::abs(angle), std::numbers::pi_v<float> - std::abs(angle)) * 0.28F
+                    * std::clamp((distance - 1.0F) / 3.0F, 0.0F, 1.0F)
+                + std::max(0.0F, 6.0F - toward) * 0.018F;
             const float time = static_cast<float>(sample) / 60.0F;
             const float candidateCost = time + std::max(0.0F, eta - time) * 4.0F;
             if (candidateCost < cost) {
@@ -285,6 +287,30 @@ Vec3 controlledVolleyVelocity(BallKinematics shot, float gravity, const ArenaGeo
     velocity.x *= scale;
     velocity.z *= scale;
     return velocity;
+}
+
+Vec3 setVelocity(Vec3 ball, Vec3 receiver, int team, bool pro) {
+    // Lead toward the net to leave the receiver room for a run-up. Aim for
+    // bonnet height on descent, compensating for the ball's small linear drag.
+    const float side = team == 0 ? 1.0F : -1.0F;
+    const float depth = std::clamp(receiver.z * side - 4.5F, 4.0F, 12.0F);
+    const float dx = std::clamp(receiver.x, -9.0F, 9.0F) - ball.x;
+    const float dz = depth * side - ball.z;
+    const float time = pro ? 1.45F : 1.85F;
+    const float gravity = pro ? 18.0F : 10.44F;
+    const float scale = std::min(1.0F / time + 0.018F, 9.0F / std::max(0.01F, std::hypot(dx, dz)));
+    const float lift = (2.1F - ball.y) / time + gravity * time * 0.51F;
+    return {dx * scale, lift, dz * scale};
+}
+
+Vec3 powerShotVelocity(Vec3 velocity, bool pro) {
+    // Accelerate along the chosen line without adding hang time or slowing a hard hit.
+    const float planar = planarLength(velocity);
+    const float limit = pro ? 28.0F : 18.0F;
+    const float room = limit * limit - velocity.y * velocity.y;
+    if (planar < 0.01F || room <= planar * planar) return velocity;
+    const float factor = std::min(1.25F, std::sqrt(room) / planar);
+    return {velocity.x * factor, velocity.y, velocity.z * factor};
 }
 
 Vec3 directionalDodge(float heading, float throttle, float steer) {

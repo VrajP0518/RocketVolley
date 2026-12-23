@@ -116,7 +116,7 @@ std::optional<PlayerInputPacket> decodePlayerInput(std::span<const std::uint8_t>
         || packet.playerSlot >= MaximumPlayerSlots
         || std::abs(packet.throttle) > 1.0F
         || std::abs(packet.steer) > 1.0F
-        || (packet.flags & ~(JumpPressed | DodgePressed | BoostHeld | PowerupPressed)) != 0) {
+        || (packet.flags & ~(JumpPressed | DodgePressed | BoostHeld | PowerupPressed | SetHeld)) != 0) {
         return std::nullopt;
     }
     return packet;
@@ -200,7 +200,7 @@ bool protocolSelfTest() {
     input.playerSlot = 5;
     input.throttle = 0.75F;
     input.steer = -0.25F;
-    input.flags = JumpPressed | BoostHeld | PowerupPressed;
+    input.flags = JumpPressed | BoostHeld | PowerupPressed | SetHeld;
     const std::vector<std::uint8_t> encodedInput = encodePlayerInput(input);
     const std::optional<PlayerInputPacket> decodedInput = decodePlayerInput(encodedInput);
     if (!decodedInput.has_value()

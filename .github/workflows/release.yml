@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag matching the CMake version (for example, v0.13)"
+        description: "Release tag matching the CMake version (for example, v0.14)"
         required: true
-        default: "v0.13"
+        default: "v0.14"
 
 permissions:
   contents: write

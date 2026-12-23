@@ -136,6 +136,74 @@ int Game::Impl::runHeadlessTests() {
     check(std::abs(identicalHeadings[0] - identicalHeadings[1]) < 0.00001F,
         "AI and human steering share the same physical turn rate");
 
+    // Feed the same physical reception through normal play, set and power.
+    std::array<Vec3, 3> returns{};
+    for (int count = 0; count < 3; ++count) {
+        prepare();
+        resetCar(cars[0], {0.0F, 0.5F, 12.0F}, Pi);
+        resetCar(cars[1], {6.0F, 0.5F, 13.0F}, Pi);
+        for (int i = 0; i < count; ++i) registerTeamTouch(0);
+        Controls input;
+        input.setHeld = count > 0;
+        input.throttle = 1.0F;
+        physics.setLinearVelocity(cars[0].body, {0.0F, 0.0F, -7.0F});
+        physics.setTransform(ball, {0.0F, 1.7F, 9.7F}, {});
+        physics.setLinearVelocity(ball, {0.0F, -2.0F, 0.0F});
+        for (int tick = 0; tick < 12 && rallyTouches == 0; ++tick) fixedUpdate(input);
+        returns[count] = physics.linearVelocity(ball);
+        check(rallyTouches == 1 && teamTouches[0] == count + 1, "one car contact advances one touch");
+        updateTactics(0.0F, true);
+        if (count == 1) {
+            check(setReceiver == 1 && teamPlans[0].striker == 1 && returns[count].x > 2.0F
+                && returns[count].y > 10.0F, "held set sends second touch into partner's approach lane");
+            cars[1].respawnTimer = 1.0F;
+            check(chooseSetReceiver(cars[0], physics.transform(ball).position) == -1,
+                "no assisted pass to a demolished car or a parked third slot");
+        }
+        if (count == 2) {
+            check(setReceiver == -1 && teamPlans[0].striker == -1 && thirdTouchBoostTimer > 0.0F
+                && returns[2].z < returns[0].z && std::abs(returns[2].y - returns[0].y) < 0.01F,
+                "third touch overrides set immediately and retires the attacking bot");
+            check(registerTeamTouch(1) == TouchResult::Normal && teamTouches[0] == 0
+                && teamTouches[1] == 1 && thirdTouchBoostTimer == 0.0F,
+                "opponent reception ends the power window and starts a fresh possession");
+        }
+    }
+    prepare();
+    resetCar(cars[0], {0.0F, 0.5F, 12.0F}, Pi);
+    resetCar(cars[1], {6.0F, 0.5F, 13.0F}, Pi);
+    physics.setTransform(ball, {0.0F, 2.2F, 11.5F}, {});
+    physics.setLinearVelocity(ball, {0.0F, -5.0F, 0.0F});
+    Controls pass;
+    pass.setHeld = true;
+    for (int tick = 0; tick < 24 && rallyTouches == 0; ++tick) fixedUpdate(pass);
+    check(setReceiver == 1 && teamTouches[0] == 1, "player opens with a real first-touch pass");
+    for (int tick = 0; tick < 210 && rallyTouches == 1 && state == MatchState::Playing; ++tick) fixedUpdate({});
+    check(setReceiver == 0 && teamTouches[0] == 2 && cars[1].touchRecovery > 0.0F,
+        "AI partner meets the human pass and sets it back for a power shot");
+
+    for (Difficulty level : {Difficulty::Rookie, Difficulty::Pro}) {
+        for (int slot : {0, 1}) {
+            difficulty = level;
+            startMatch(GameMode::LocalCoop);
+            resetRound(0);
+            if (slot == 1) resetRound(0);
+            Controls launch;
+            launch.boostHeld = true;
+            launch.throttle = 1.0F;
+            const Vec3 before = physics.transform(cars[slot].body).position;
+            while (state == MatchState::ServeCountdown)
+                countdownFixedUpdate(slot == 0 ? launch : Controls{}, slot == 1 ? launch : Controls{});
+            check(servingCar == slot && quickServe && length2D(subtract(before, physics.transform(cars[slot].body).position)) < 0.05F,
+                "holding boost during countdown arms quick serve without a false start");
+            for (int tick = 0; tick < 100 && serveInProgress; ++tick) fixedUpdate({});
+            const auto delivery = predictBallFlight({physics.transform(ball).position, physics.linearVelocity(ball)},
+                level == Difficulty::Pro ? 18.0F : 10.44F, ballElasticity);
+            check(rallyTouches == 1 && lastTouchTeam == 0 && delivery.landed && delivery.landing().z < 0.0F,
+                "quick serve requires real contact and reaches the opposing half");
+        }
+    }
+
     const auto wideFraming = ballCameraFraming({0.0F, 5.0F, 10.0F}, {-4.0F, 1.0F, 0.0F},
         {4.0F, 2.0F, 0.0F}, 16.0F / 9.0F, 58.0F);
     const auto narrowFraming = ballCameraFraming(wideFraming.position, {-4.0F, 1.0F, 0.0F},
@@ -395,6 +463,8 @@ int Game::Impl::runHeadlessTests() {
             int touches = 0;
             int points = 0;
             int exchanges = 0;
+            int sets = 0;
+            int powerShots = 0;
             int rallyExchanges = 0;
             int bestExchanges = 0;
             int previousTouchTeam = -1;
@@ -411,6 +481,8 @@ int Game::Impl::runHeadlessTests() {
                     rallyExchanges = 0;
                 } else if (state == MatchState::GameOver) break;
                 if (rallyTouches > touchesBefore) {
+                    if (setReceiver >= 0) ++sets;
+                    if (thirdTouchBoostTimer > 0.0F) ++powerShots;
                     if (previousTouchTeam >= 0 && lastTouchTeam != previousTouchTeam) {
                         ++exchanges;
                         bestExchanges = std::max(bestExchanges, ++rallyExchanges);
@@ -427,7 +499,9 @@ int Game::Impl::runHeadlessTests() {
             }
             TraceLog(LOG_INFO, "HEADLESS: simulation mode=%d difficulty=%d touches=%d points=%d best_rally=%d exchanges=%d best_exchanges=%d",
                 static_cast<int>(mode), static_cast<int>(level), touches, points, bestRallyTouches, exchanges, bestExchanges);
-            check(bestRallyTouches >= 3 && exchanges >= 2,
+            TraceLog(LOG_INFO, "HEADLESS: sets=%d power_shots=%d", sets, powerShots);
+            check(sets > 0 && powerShots > 0, "both team sizes and difficulties construct a three-touch play");
+            check(bestRallyTouches >= 4 && exchanges >= 3 && bestExchanges >= 2,
                 "seeded teams sustain real exchanges between opposing teams");
             check(finite && (points > 0 || rallyTouches >= 4) && touches + rallyTouches > 0, "60-second seeded AI match progresses with physical contacts and finite state");
         }
@@ -610,6 +684,11 @@ int Game::Impl::runHeadlessTests() {
 
     // UC-09: driving bindings take priority over optional gameplay shortcuts.
     const auto savedBindings = bindings;
+    std::istringstream oldControls("forward=70\n"); // F was already in use.
+    bindings = DefaultBindings;
+    readSettings(oldControls);
+    check(boundKey(BindAction::Forward) == KEY_F && boundKey(BindAction::Set) != KEY_F
+        && bindingsAreUnique(bindings), "legacy driving keys survive the addition of a set binding");
     for (int key : {KEY_ONE, KEY_TWO, KEY_TAB, KEY_G, KEY_LEFT_BRACKET, KEY_RIGHT_BRACKET, KEY_L, KEY_F2}) {
         bindings = DefaultBindings;
         check(gameplayShortcutPressed(key, true) && !gameplayShortcutPressed(key, false),
